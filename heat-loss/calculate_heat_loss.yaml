@@ -1,0 +1,579 @@
+blueprint:
+  name: Calculate Heat Loss
+  description: |
+    🕒 **Runs hourly** to estimate your home's heat loss in Watts per Kelvin (`W/K`) and peak heating demand (`kW`).
+
+    ### Features
+    - **Actual Heat Loss (`W/K`)**: Tracks real-world day-to-day heat loss across the analysis window, including internal heat gains and ventilation losses.
+    - **Theoretical Fabric Heat Loss (`W/K`)**: Estimates the steady-state heat loss rate of the building envelope, gated by environmental stability checks (minimum indoor–outdoor $\Delta T$, bounded indoor temperature drift, and closed external openings).
+    - **Heat Pump Design Heat Loss (`W/K`) & Peak Design Power (`kW`)**: Calculates the active heating load required from your heating system (excluding continuing background electricity and occupant heat gains) and projects peak power demand at your winter design temperature.
+    - **Hot Water (DHW) Filtering**: Optional filtering to count heating fuel only when the central heating system is active or calling for heat, excluding domestic hot water spikes.
+    - **Internal Gains & Thermal Mass Compensation**: Accounts for sensible heat from household electricity consumption, occupant metabolic heat, and heat stored in or released from the building fabric over the analysis window.
+
+    ### When Theoretical & Design Estimates Are Most Accurate
+    - Outdoor temperatures are cold, creating a clear indoor–outdoor temperature difference ($\Delta T$).
+    - Weather is overcast (minimal unmeasured passive solar gain).
+    - External windows, doors, and covers remain closed.
+    - The home is heated evenly at a steady temperature.
+  domain: automation
+  source_url: https://github.com/HarvsG/HomeAssistant-Blueprints/blob/main/heat-loss/calculate_heat_loss.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+
+  input:
+    # =========================================================================
+    # 1. REQUIRED CORE INPUTS & HEATING PARAMETERS
+    # =========================================================================
+    core_inputs:
+      name: "Core Sensors & Heating System"
+      icon: mdi:fire-circle
+      collapsed: false
+      input:
+        indoor_temp_sensor:
+          name: Indoor temperature sensor
+          description: >
+            Temperature sensor with long-term statistics (`state_class: measurement`),
+            ideally a group average across heated rooms.
+          selector:
+            entity:
+              filter:
+                domain: sensor
+                device_class: temperature
+
+        outdoor_temp_sensor:
+          name: Outdoor temperature sensor
+          description: >
+            External temperature sensor with long-term statistics (`state_class: measurement`).
+          selector:
+            entity:
+              filter:
+                domain: sensor
+                device_class: temperature
+
+        gas_use_entity:
+          name: Heating energy use sensor
+          description: >
+            Cumulative energy sensor (`kWh`, `state_class: total_increasing`) measuring fuel or energy
+            input to your heating source. Multiplied by Efficiency to estimate delivered space heat.
+            If using a direct thermal heat meter, set Efficiency to `1.0`.
+          selector:
+            entity:
+              filter:
+                domain: sensor
+
+        efficiency:
+          name: Heating system efficiency
+          description: >
+            Heating system efficiency (`0–1` for boilers, or seasonal COP for heat pumps).
+          default: 0.85
+          selector:
+            number:
+              min: 0.1
+              max: 8.0
+              step: 0.01
+              mode: box
+
+        time_window_hours:
+          name: Time window (hours)
+          description: >
+            Number of hours back to analyse. Multiples of 24 hours (`24`, `48`, `72`) are recommended
+            to avoid daily heating schedule bias.
+          default: 24
+          selector:
+            number:
+              min: 6
+              max: 168
+              step: 1
+              unit_of_measurement: h
+              mode: slider
+
+        boiler_duty_sensor:
+          name: Central heating active duty sensor (Optional)
+          description: >
+            Numeric sensor (`0–100%`, `state_class: measurement`) indicating when space heating is active.
+            Used to exclude domestic hot water (DHW) energy increments when the heating circuit is idle.
+          default:
+          selector:
+            entity:
+              filter:
+                domain: sensor
+
+        thermal_mass_capacity_kwh_per_k:
+          name: Building thermal mass capacity (Optional)
+          description: >
+            Effective thermal capacity of the conditioned interior (`kWh` stored or released per `1 K`
+            change in indoor temperature). Compensates for net warming or cooling over the time window.
+          default: 2.5
+          selector:
+            number:
+              min: 0.0
+              max: 25.0
+              step: 0.1
+              unit_of_measurement: kWh/K
+              mode: box
+
+    # =========================================================================
+    # 2. ACTUAL HEAT LOSS (DAY-TO-DAY TRACKING) & INTERNAL GAINS
+    # =========================================================================
+    actual_heat_loss_section:
+      name: "Output 1: Actual Heat Loss & Internal Heat Gains"
+      icon: mdi:home-thermometer-outline
+      collapsed: false
+      input:
+        output_actual_heat_loss:
+          name: "Actual Heat Loss output (W/K)"
+          description: >
+            Input number entity (`W/K`) updated on every run with the actual heat loss rate over the window
+            (including internal heat gains and any open-window ventilation losses).
+          default:
+          selector:
+            entity:
+              filter:
+                domain: input_number
+
+        electricity_use_entity:
+          name: Electricity consumption sensor (Optional)
+          description: >
+            Cumulative electricity consumption sensor (`kWh`) excluding the heating source above.
+            Accounts for appliance and lighting energy that converts into space heat inside the home.
+          default:
+          selector:
+            entity:
+              filter:
+                domain: sensor
+
+        electricity_heat_factor:
+          name: Electricity-to-space-heat factor
+          description: >
+            Fraction of electrical consumption that remains as sensible heat inside the thermal envelope
+            (e.g. `0.90` if most electricity is used indoors, or lower if outdoor loads/EV charging are included).
+          default: 0.90
+          selector:
+            number:
+              min: 0.0
+              max: 1.0
+              step: 0.05
+              mode: box
+
+        occupancy_sensor:
+          name: Occupancy count entity (Optional)
+          description: >
+            Zone or numeric sensor whose state represents the number of people at home (e.g. `zone.home`).
+          default:
+          selector:
+            entity:
+              filter:
+                domain:
+                  - zone
+                  - sensor
+                  - input_number
+
+        watts_per_occupant:
+          name: Metabolic heat per occupant
+          description: >
+            Average sensible heat output per person at home (`~80 W` for a resting adult).
+          default: 80
+          selector:
+            number:
+              min: 0
+              max: 150
+              step: 5
+              unit_of_measurement: W
+              mode: box
+
+    # =========================================================================
+    # 3. THEORETICAL FABRIC HEAT LOSS & ENVIRONMENTAL FILTERS
+    # =========================================================================
+    theoretical_heat_loss_section:
+      name: "Output 2: Theoretical Fabric Heat Loss & Stability Filters"
+      icon: mdi:shield-home-outline
+      collapsed: false
+      input:
+        output_theoretical_heat_loss:
+          name: "Theoretical Fabric Heat Loss output (W/K)"
+          description: >
+            Input number entity (`W/K`) representing the building envelope's steady-state Heat Transfer
+            Coefficient (HTC). Updates only when external openings remained closed and stability thresholds are met.
+          default:
+          selector:
+            entity:
+              filter:
+                domain: input_number
+
+        openings_entities:
+          name: External windows, doors & covers (Optional)
+          description: >
+            Select windows, patio doors, or covers that vent conditioned air to the outside
+            (avoid selecting brief-use entry doors if they are opened daily). If any selected entity
+            is open (`on` or `open`), or was opened during the analysis window, the Theoretical and
+            Design outputs will not be overwritten.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: binary_sensor
+                  device_class:
+                    - window
+                    - door
+                    - opening
+                    - garage_door
+                - domain: cover
+                  device_class:
+                    - window
+                    - door
+                    - garage
+                    - damper
+                    - shutter
+                    - blind
+                    - shade
+                    - curtain
+                    - gate
+                    - awning
+
+        min_delta_t:
+          name: Minimum average indoor–outdoor ΔT
+          description: >
+            Minimum average temperature difference (`K`) required to update the Theoretical and Design outputs.
+            Prevents noisy readings during mild weather.
+          default: 6.0
+          selector:
+            number:
+              min: 2.0
+              max: 15.0
+              step: 0.5
+              unit_of_measurement: K
+              mode: box
+
+        max_indoor_drift_k:
+          name: Maximum indoor temperature drift
+          description: >
+            Maximum net change in indoor temperature (`|T_end - T_start|`) allowed over the analysis window
+            to qualify as a steady-state run for Theoretical and Design updates.
+          default: 1.5
+          selector:
+            number:
+              min: 0.2
+              max: 5.0
+              step: 0.1
+              unit_of_measurement: K
+              mode: box
+
+    # =========================================================================
+    # 4. HEAT PUMP DESIGN HEAT LOSS & PEAK DESIGN POWER
+    # =========================================================================
+    design_heat_loss_section:
+      name: "Output 3: Heat Pump Design Heat Loss & Design Temperatures"
+      icon: mdi:heat-pump-outline
+      collapsed: false
+      input:
+        output_design_heat_loss:
+          name: "Heat Pump Design Heat Loss output (W/K)"
+          description: >
+            Input number entity (`W/K`) for the net heating system load per Kelvin (excluding continuing
+            background electricity and occupant gains). Updates only when stability conditions are met.
+          default:
+          selector:
+            entity:
+              filter:
+                domain: input_number
+
+        output_design_power_kw:
+          name: "Heat Pump Peak Design Power output (kW, Optional)"
+          description: >
+            Optional input number entity (`kW`) to store the peak heat output required at your
+            Design Outdoor and Indoor Temperatures.
+          default:
+          selector:
+            entity:
+              filter:
+                domain: input_number
+
+        design_outdoor_temp:
+          name: Design outdoor temperature
+          description: >
+            External winter design temperature used to calculate peak heating demand (e.g. `-3.0°C`).
+          default: -3.0
+          selector:
+            number:
+              min: -25.0
+              max: 10.0
+              step: 0.5
+              unit_of_measurement: "°C"
+              mode: box
+
+        design_indoor_temp:
+          name: Design indoor temperature
+          description: >
+            Target indoor temperature at winter design conditions (e.g. `20.5°C`).
+          default: 20.5
+          selector:
+            number:
+              min: 15.0
+              max: 25.0
+              step: 0.5
+              unit_of_measurement: "°C"
+              mode: box
+
+triggers:
+  - trigger: time_pattern
+    hours: "*"
+    minutes: 5
+
+variables:
+  tw: !input time_window_hours
+  indoor_sensor: !input indoor_temp_sensor
+  outdoor_sensor: !input outdoor_temp_sensor
+  gas_entity: !input gas_use_entity
+  eff: !input efficiency
+  boiler_duty_entity: !input boiler_duty_sensor
+  openings_list: !input openings_entities
+  elec_entity: !input electricity_use_entity
+  elec_factor: !input electricity_heat_factor
+  occ_entity: !input occupancy_sensor
+  occ_watts: !input watts_per_occupant
+  thermal_mass_kwh_k: !input thermal_mass_capacity_kwh_per_k
+  min_dt: !input min_delta_t
+  max_drift: !input max_indoor_drift_k
+  t_design_out: !input design_outdoor_temp
+  t_design_in: !input design_indoor_temp
+  out_actual: !input output_actual_heat_loss
+  out_theoretical: !input output_theoretical_heat_loss
+  out_design_wk: !input output_design_heat_loss
+  out_design_kw: !input output_design_power_kw
+  elec_use: 0
+
+actions:
+  - alias: Get indoor and outdoor temperature statistics (5 min means)
+    action: recorder.get_statistics
+    data:
+      period: 5minute
+      types:
+        - mean
+      start_time: "{{ now() - timedelta(hours=tw) }}"
+      end_time: "{{ now() }}"
+      statistic_ids:
+        - "{{ indoor_sensor }}"
+        - "{{ outdoor_sensor }}"
+    response_variable: io_list
+
+  - variables:
+      in_stats: "{{ io_list.statistics.get(indoor_sensor, []) }}"
+      out_stats: "{{ io_list.statistics.get(outdoor_sensor, []) }}"
+      window_start_ts: "{{ (now() - timedelta(hours=tw)).timestamp() }}"
+      any_opening_active_in_window: >-
+        {%- set ns = namespace(opened=false) -%}
+        {%- if openings_list is iterable and (openings_list | length) > 0 -%}
+          {%- for ent in openings_list -%}
+            {%- set st = states(ent) -%}
+            {%- set lc = states[ent].last_changed if states[ent] is defined and states[ent] is not none else none -%}
+            {%- if st in ['on', 'open', 'opening'] -%}
+              {%- set ns.opened = true -%}
+            {%- elif lc is not none and as_timestamp(lc, 0) > (window_start_ts | float(0)) and st in ['off', 'closed'] -%}
+              {%- set ns.opened = true -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{ ns.opened }}
+      mean_delta_t: >-
+        {%- set d = namespace(diffs=[]) -%}
+        {%- for in_e in in_stats if in_e.get('mean') is not none -%}
+          {%- for out_e in out_stats if out_e.get('mean') is not none and in_e.start == out_e.start -%}
+            {%- set d.diffs = d.diffs + [in_e.mean - out_e.mean] -%}
+          {%- endfor -%}
+        {%- endfor -%}
+        {{ ((d.diffs | sum) / (d.diffs | length)) if (d.diffs | length) > 0 else 0 }}
+      indoor_temp_change: >-
+        {%- if (in_stats | length) >= 6 -%}
+          {%- set start_mean = (in_stats[:3] | map(attribute='mean') | sum) / 3.0 -%}
+          {%- set end_mean = (in_stats[-3:] | map(attribute='mean') | sum) / 3.0 -%}
+          {{ (end_mean - start_mean) | round(3) }}
+        {%- elif (in_stats | length) >= 2 -%}
+          {{ (in_stats[-1].mean - in_stats[0].mean) | round(3) }}
+        {%- else -%}
+          0.0
+        {%- endif -%}
+
+  - alias: Optionally get electricity usage
+    choose:
+      - conditions: "{{ elec_entity is not none and elec_entity != '' }}"
+        sequence:
+          - action: recorder.get_statistics
+            data:
+              period: 5minute
+              start_time: "{{ now() - timedelta(hours=tw) }}"
+              end_time: "{{ now() }}"
+              statistic_ids:
+                - "{{ elec_entity }}"
+              types:
+                - change
+            response_variable: elec_stats
+          - variables:
+              elec_changes: "{{ elec_stats.statistics.get(elec_entity, []) | map(attribute='change') | select('number') | list }}"
+              elec_use: "{{ elec_changes | sum }}"
+    default: []
+
+  - alias: Get gas usage and optional heating-demand filter statistics
+    action: recorder.get_statistics
+    data:
+      period: 5minute
+      start_time: "{{ now() - timedelta(hours=tw, minutes=40) }}"
+      end_time: "{{ now() }}"
+      statistic_ids: >-
+        {%- set ids = [gas_entity] -%}
+        {%- if boiler_duty_entity is not none and boiler_duty_entity != '' -%}
+          {%- set ids = ids + [boiler_duty_entity] -%}
+        {%- endif -%}
+        {{ ids }}
+      types:
+        - change
+        - mean
+    response_variable: gas_and_filter_stats
+
+  - variables:
+      gas_raw: "{{ gas_and_filter_stats.statistics.get(gas_entity, []) }}"
+      duty_raw: "{{ gas_and_filter_stats.statistics.get(boiler_duty_entity, []) if boiler_duty_entity else [] }}"
+      total_gas_use: >-
+        {%- set ns = namespace(total=0.0) -%}
+        {%- for g in gas_raw -%}
+          {%- set g_ts = as_timestamp(g.start) -%}
+          {%- set chg = g.get('change') | float(0) -%}
+          {%- if g_ts >= (window_start_ts | float(0)) and chg > 0 -%}
+            {%- set ns.total = ns.total + chg -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ns.total | round(3) }}
+      heating_gas_use: >-
+        {%- set ns = namespace(heating=0.0) -%}
+        {%- for g in gas_raw -%}
+          {%- set g_ts = as_timestamp(g.start) -%}
+          {%- set chg = g.get('change') | float(0) -%}
+          {%- if g_ts >= (window_start_ts | float(0)) and chg > 0 -%}
+            {%- set lookback_start = g_ts - 2100 -%}
+            {%- set lookback_end = g_ts + 300 -%}
+            {%- set f = namespace(has_duty_data=false, duty_active=false) -%}
+            {%- for d in duty_raw -%}
+              {%- set d_ts = as_timestamp(d.start) -%}
+              {%- if d_ts >= lookback_start and d_ts <= lookback_end and d.get('mean') is not none -%}
+                {%- set f.has_duty_data = true -%}
+                {%- if (d.get('mean') | float(0)) > 0 -%}
+                  {%- set f.duty_active = true -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- if f.has_duty_data -%}
+              {%- if f.duty_active -%}
+                {%- set ns.heating = ns.heating + chg -%}
+              {%- endif -%}
+            {%- else -%}
+              {%- set ns.heating = ns.heating + chg -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {{ ns.heating | round(3) }}
+      excluded_dhw_gas_use: "{{ (total_gas_use - heating_gas_use) | round(3) }}"
+
+  - variables:
+      window_hours: "{{ [tw | float(24), 1.0] | max }}"
+      occupants_count: >-
+        {%- if occ_entity is not none and occ_entity != '' -%}
+          {{ states(occ_entity) | float(0) }}
+        {%- else -%}
+          0.0
+        {%- endif -%}
+      heating_power_w: "{{ ((heating_gas_use * (eff | float(0.85)) * 1000.0) / window_hours) | round(1) }}"
+      elec_power_w: "{{ (((elec_use | float(0)) * (elec_factor | float(0.9)) * 1000.0) / window_hours) | round(1) }}"
+      occupant_power_w: "{{ (occupants_count * (occ_watts | float(80))) | round(1) }}"
+      thermal_mass_power_w: "{{ (((indoor_temp_change | float(0)) * (thermal_mass_kwh_k | float(0)) * 1000.0) / window_hours) | round(1) }}"
+      actual_net_power_w: "{{ (heating_power_w + elec_power_w + occupant_power_w - thermal_mass_power_w) | round(1) }}"
+      actual_heat_loss_w_k: >-
+        {%- if (mean_delta_t | float(0)) >= 2.0 -%}
+          {{ (actual_net_power_w / (mean_delta_t | float)) | round(1) }}
+        {%- else -%}
+          0.0
+        {%- endif -%}
+      theoretical_heat_loss_w_k: "{{ actual_heat_loss_w_k }}"
+      design_net_heating_power_w: "{{ [heating_power_w - thermal_mass_power_w, 0.0] | max | round(1) }}"
+      design_heat_loss_w_k: >-
+        {%- if (mean_delta_t | float(0)) >= 2.0 -%}
+          {{ (design_net_heating_power_w / (mean_delta_t | float)) | round(1) }}
+        {%- else -%}
+          0.0
+        {%- endif -%}
+      design_delta_t: "{{ ((t_design_in | float(20.5)) - (t_design_out | float(-3.0))) | round(1) }}"
+      design_power_kw: "{{ ((design_heat_loss_w_k * design_delta_t) / 1000.0) | round(2) }}"
+      design_fabric_worst_case_kw: "{{ ((theoretical_heat_loss_w_k * design_delta_t) / 1000.0) | round(2) }}"
+      is_clean_steady_window: >-
+        {{
+          (mean_delta_t | float(0)) >= (min_dt | float(6.0))
+          and not any_opening_active_in_window
+          and ((indoor_temp_change | float(0)) | abs) <= (max_drift | float(1.5))
+          and theoretical_heat_loss_w_k > 10
+          and theoretical_heat_loss_w_k < 1000
+        }}
+
+  - alias: "Update Output 1: Actual Heat Loss (W/K) — updates every valid run"
+    if:
+      - condition: template
+        value_template: "{{ out_actual is not none and out_actual != '' and actual_heat_loss_w_k > 10 and actual_heat_loss_w_k < 1000 }}"
+    then:
+      - action: input_number.set_value
+        data:
+          value: "{{ actual_heat_loss_w_k }}"
+        target:
+          entity_id: "{{ out_actual }}"
+
+  - alias: "Update Output 2: Theoretical Fabric Heat Loss (W/K) — updates only on clean steady runs"
+    if:
+      - condition: template
+        value_template: "{{ out_theoretical is not none and out_theoretical != '' and is_clean_steady_window }}"
+    then:
+      - action: input_number.set_value
+        data:
+          value: "{{ theoretical_heat_loss_w_k }}"
+        target:
+          entity_id: "{{ out_theoretical }}"
+
+  - alias: "Update Output 3: Heat Pump Design Heat Loss (W/K) — updates only on clean steady runs"
+    if:
+      - condition: template
+        value_template: "{{ out_design_wk is not none and out_design_wk != '' and is_clean_steady_window }}"
+    then:
+      - action: input_number.set_value
+        data:
+          value: "{{ design_heat_loss_w_k }}"
+        target:
+          entity_id: "{{ out_design_wk }}"
+
+  - alias: "Update Output 4: Heat Pump Peak Design Power (kW) — updates only on clean steady runs"
+    if:
+      - condition: template
+        value_template: "{{ out_design_kw is not none and out_design_kw != '' and is_clean_steady_window }}"
+    then:
+      - action: input_number.set_value
+        data:
+          value: "{{ design_power_kw }}"
+        target:
+          entity_id: "{{ out_design_kw }}"
+
+  - alias: "Fire custom event with full breakdown & design power attributes"
+    event: heat_loss_calculated
+    event_data:
+      actual_heat_loss_w_k: "{{ actual_heat_loss_w_k }}"
+      theoretical_heat_loss_w_k: "{{ theoretical_heat_loss_w_k }}"
+      design_heat_loss_w_k: "{{ design_heat_loss_w_k }}"
+      design_power_kw: "{{ design_power_kw }}"
+      design_power_w: "{{ (design_power_kw * 1000) | round(0) }}"
+      design_fabric_worst_case_kw: "{{ design_fabric_worst_case_kw }}"
+      design_outdoor_temp_c: "{{ t_design_out }}"
+      design_indoor_temp_c: "{{ t_design_in }}"
+      design_delta_t_k: "{{ design_delta_t }}"
+      mean_delta_t_k: "{{ mean_delta_t | round(2) }}"
+      total_gas_kwh: "{{ total_gas_use }}"
+      heating_gas_kwh: "{{ heating_gas_use }}"
+      excluded_dhw_gas_kwh: "{{ excluded_dhw_gas_use }}"
+      any_opening_active_in_window: "{{ any_opening_active_in_window }}"
+      indoor_temp_change_k: "{{ indoor_temp_change }}"
+      is_clean_steady_window: "{{ is_clean_steady_window }}"
+
+mode: single
