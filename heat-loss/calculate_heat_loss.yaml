@@ -287,21 +287,13 @@ blueprint:
               filter:
                 domain: input_number
 
-        output_design_power_kw:
-          name: "Heat Pump Peak Design Power output (kW, Optional)"
-          description: >
-            Optional input number entity (`kW`) to store the peak heat output required at your
-            Design Outdoor and Indoor Temperatures.
-          default:
-          selector:
-            entity:
-              filter:
-                domain: input_number
-
         design_outdoor_temp:
           name: Design outdoor temperature
           description: >
-            External winter design temperature used to calculate peak heating demand (e.g. `-3.0°C`).
+            External winter design temperature used to calculate peak heating demand.
+            This varies by country and region—look up your local 99% winter design temperature
+            (for example via MCS/CIBSE tables in the UK, ASHRAE 99% heating design data in North America,
+            or EN 12831 / national building-standard climate tables in Europe; e.g. `-3.0°C` for London).
           default: -3.0
           selector:
             number:
@@ -314,7 +306,7 @@ blueprint:
         design_indoor_temp:
           name: Design indoor temperature
           description: >
-            Target indoor temperature at winter design conditions (e.g. `20.5°C`).
+            Target indoor temperature at winter design conditions (e.g. `20.5°C` or `21.0°C`).
           default: 20.5
           selector:
             number:
@@ -323,6 +315,18 @@ blueprint:
               step: 0.5
               unit_of_measurement: "°C"
               mode: box
+
+        output_design_power_kw:
+          name: "Heat Pump Peak Design Power output (kW, Optional)"
+          description: >
+            Optional input number entity (`kW`) to store the peak heat output required at winter design
+            conditions. Requires both **Design outdoor temperature** and **Design indoor temperature**
+            above to be set (`Design Heat Loss × (Design Indoor − Design Outdoor)`).
+          default:
+          selector:
+            entity:
+              filter:
+                domain: input_number
 
 triggers:
   - trigger: time_pattern
