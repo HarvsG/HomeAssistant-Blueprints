@@ -106,6 +106,21 @@ blueprint:
                 - domain: binary_sensor
                 - domain: switch
 
+        fuel_exclusion_entities:
+          name: Fuel exclusion sensors (Optional)
+          description: >
+            Binary sensors whose `on` periods represent energy lost outside the thermal envelope—any
+            heating fuel consumption recorded during these windows is excluded from the heat loss calculation.
+            Examples: a **Showering** or **Bathing** sensor (hot water heat lost down the drain),
+            **Cooking with extractor fan** (gas hob heat vented outside), or **Pool / Hot tub heating**.
+            Queried via `recorder.get_history`.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: binary_sensor
+
         thermal_mass_capacity_kwh_per_k:
           name: Building thermal mass capacity (Optional)
           description: >
@@ -167,7 +182,8 @@ blueprint:
           name: Occupancy count entity (Optional)
           description: >
             Zone or numeric sensor whose state represents the number of people at home (e.g. `zone.home`).
-            Time-weighted over the full analysis window via `recorder.get_history`.
+            Time-weighted over the full analysis window via `recorder.get_history` (assumes `80 W` of
+            sensible metabolic heat per occupant).
           default:
           selector:
             entity:
@@ -176,19 +192,6 @@ blueprint:
                   - zone
                   - sensor
                   - input_number
-
-        watts_per_occupant:
-          name: Metabolic heat per occupant
-          description: >
-            Average sensible heat output per person at home (`~80 W` for a resting adult).
-          default: 80
-          selector:
-            number:
-              min: 0
-              max: 150
-              step: 5
-              unit_of_measurement: W
-              mode: box
 
     # =========================================================================
     # 3. THEORETICAL FABRIC HEAT LOSS & ENVIRONMENTAL FILTERS
@@ -287,21 +290,13 @@ blueprint:
               filter:
                 domain: input_number
 
-        output_design_power_kw:
-          name: "Heat Pump Peak Design Power output (kW, Optional)"
-          description: >
-            Optional input number entity (`kW`) to store the peak heat output required at your
-            Design Outdoor and Indoor Temperatures.
-          default:
-          selector:
-            entity:
-              filter:
-                domain: input_number
-
         design_outdoor_temp:
           name: Design outdoor temperature
           description: >
-            External winter design temperature used to calculate peak heating demand (e.g. `-3.0°C`).
+            External winter design temperature used to calculate peak heating demand.
+            This varies by country and region—look up your local 99% winter design temperature
+            (for example via MCS/CIBSE tables in the UK, ASHRAE 99% heating design data in North America,
+            or EN 12831 / national building-standard climate tables in Europe; e.g. `-3.0°C` for London).
           default: -3.0
           selector:
             number:
@@ -314,7 +309,7 @@ blueprint:
         design_indoor_temp:
           name: Design indoor temperature
           description: >
-            Target indoor temperature at winter design conditions (e.g. `20.5°C`).
+            Target indoor temperature at winter design conditions (e.g. `20.5°C` or `21.0°C`).
           default: 20.5
           selector:
             number:
@@ -323,6 +318,18 @@ blueprint:
               step: 0.5
               unit_of_measurement: "°C"
               mode: box
+
+        output_design_power_kw:
+          name: "Heat Pump Peak Design Power output (kW, Optional)"
+          description: >
+            Optional input number entity (`kW`) to store the peak heat output required at winter design
+            conditions. Requires both **Design outdoor temperature** and **Design indoor temperature**
+            above to be set (`Design Heat Loss × (Design Indoor − Design Outdoor)`).
+          default:
+          selector:
+            entity:
+              filter:
+                domain: input_number
 
 triggers:
   - trigger: time_pattern
@@ -336,11 +343,12 @@ variables:
   gas_entity: !input gas_use_entity
   eff: !input efficiency
   heating_entity: !input heating_active_entity
+  fuel_exclusions_list: !input fuel_exclusion_entities
   openings_list: !input openings_entities
   elec_entity: !input electricity_use_entity
   elec_factor: !input electricity_heat_factor
   occ_entity: !input occupancy_sensor
-  occ_watts: !input watts_per_occupant
+  occ_watts: 80
   thermal_mass_kwh_k: !input thermal_mass_capacity_kwh_per_k
   min_dt: !input min_delta_t
   max_drift: !input max_indoor_drift_k
@@ -364,6 +372,9 @@ actions:
         {%- set ids = [] -%}
         {%- if heating_entity is not none and heating_entity != '' -%}
           {%- set ids = ids + [heating_entity] -%}
+        {%- endif -%}
+        {%- if fuel_exclusions_list is iterable and fuel_exclusions_list is not string and (fuel_exclusions_list | length) > 0 -%}
+          {%- set ids = ids + (fuel_exclusions_list | list) -%}
         {%- endif -%}
         {%- if occ_entity is not none and occ_entity != '' -%}
           {%- set ids = ids + [occ_entity] -%}
@@ -488,28 +499,44 @@ actions:
       heating_gas_use: >-
         {%- set ns = namespace(heating=0.0) -%}
         {%- set has_heating_hist = (heating_hist | length) > 0 -%}
+        {%- set has_exclusions = fuel_exclusions_list is iterable and fuel_exclusions_list is not string and (fuel_exclusions_list | length) > 0 -%}
         {%- for g in gas_raw -%}
           {%- set chg = g.get('change') | float(0) -%}
           {%- if chg > 0 -%}
-            {%- if not has_heating_hist -%}
-              {%- set ns.heating = ns.heating + chg -%}
-            {%- else -%}
-              {%- set g_ts = as_timestamp(g.start) -%}
-              {%- set lookback_start = g_ts - 2100 -%}
-              {%- set lookback_end = g_ts + 300 -%}
-              {%- set f = namespace(active=false) -%}
-              {%- for seg in heating_hist -%}
-                {%- set s = as_timestamp(seg.start, 0) -%}
-                {%- set e = as_timestamp(seg.end, 0) -%}
-                {%- if s <= lookback_end and e >= lookback_start -%}
-                  {%- set st = (seg.get('state', '') | string | lower) -%}
-                  {%- if st in ['heating', 'on', 'true', 'active', 'running'] or (st | float(0)) > 0 -%}
-                    {%- set f.active = true -%}
+            {%- set g_ts = as_timestamp(g.start) -%}
+            {%- set lookback_start = g_ts - 2100 -%}
+            {%- set lookback_end = g_ts + 300 -%}
+            {%- set f = namespace(excluded=false, active=false) -%}
+            {%- if has_exclusions -%}
+              {%- for ex_ent in fuel_exclusions_list -%}
+                {%- for seg in state_history.get(ex_ent, []) -%}
+                  {%- if (seg.get('state', '') | string | lower) == 'on' -%}
+                    {%- set s = as_timestamp(seg.start, 0) -%}
+                    {%- set e = as_timestamp(seg.end, 0) -%}
+                    {%- if s <= lookback_end and e >= lookback_start -%}
+                      {%- set f.excluded = true -%}
+                    {%- endif -%}
                   {%- endif -%}
-                {%- endif -%}
+                {%- endfor -%}
               {%- endfor -%}
-              {%- if f.active -%}
+            {%- endif -%}
+            {%- if not f.excluded -%}
+              {%- if not has_heating_hist -%}
                 {%- set ns.heating = ns.heating + chg -%}
+              {%- else -%}
+                {%- for seg in heating_hist -%}
+                  {%- set s = as_timestamp(seg.start, 0) -%}
+                  {%- set e = as_timestamp(seg.end, 0) -%}
+                  {%- if s <= lookback_end and e >= lookback_start -%}
+                    {%- set st = (seg.get('state', '') | string | lower) -%}
+                    {%- if st in ['heating', 'on', 'true', 'active', 'running'] or (st | float(0)) > 0 -%}
+                      {%- set f.active = true -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {%- if f.active -%}
+                  {%- set ns.heating = ns.heating + chg -%}
+                {%- endif -%}
               {%- endif -%}
             {%- endif -%}
           {%- endif -%}
