@@ -5,20 +5,23 @@ blueprint:
 
     ### Features
     - **Actual Heat Loss (`W/K`)**: Tracks real-world day-to-day heat loss across the analysis window, including internal heat gains and ventilation losses.
-    - **Theoretical Fabric Heat Loss (`W/K`)**: Estimates the steady-state heat loss rate of the building envelope, gated by environmental stability checks (minimum indoor–outdoor $\Delta T$, bounded indoor temperature drift, and closed external openings).
+    - **Theoretical Fabric Heat Loss (`W/K`)**: Estimates the steady-state heat loss rate of the building envelope, gated by environmental stability checks (minimum indoor–outdoor ΔT, bounded indoor temperature drift, and closed external openings).
     - **Heat Pump Design Heat Loss (`W/K`) & Peak Design Power (`kW`)**: Calculates the active heating load required from your heating system (excluding continuing background electricity and occupant heat gains) and projects peak power demand at your winter design temperature.
-    - **Hot Water (DHW) Filtering**: Optional filtering to count heating fuel only when the central heating system is active or calling for heat, excluding domestic hot water spikes.
+    - **Native State-History Filtering (HA 2026.12+)**: Uses `recorder.get_history` directly—no custom template helper sensors required—to:
+      - Filter out domestic hot water (DHW) fuel spikes using any native heating-active `sensor`, `binary_sensor`, or `switch`.
+      - Detect exact historical open periods for external windows, doors, and covers across the window (immune to Home Assistant restarts).
+      - Compute the true time-weighted average occupant count over the full analysis window from `zone.home` (or any occupancy counter).
     - **Internal Gains & Thermal Mass Compensation**: Accounts for sensible heat from household electricity consumption, occupant metabolic heat, and heat stored in or released from the building fabric over the analysis window.
 
     ### When Theoretical & Design Estimates Are Most Accurate
-    - Outdoor temperatures are cold, creating a clear indoor–outdoor temperature difference ($\Delta T$).
+    - Outdoor temperatures are cold, creating a clear indoor–outdoor temperature difference (ΔT).
     - Weather is overcast (minimal unmeasured passive solar gain).
     - External windows, doors, and covers remain closed.
     - The home is heated evenly at a steady temperature.
   domain: automation
   source_url: https://github.com/HarvsG/HomeAssistant-Blueprints/blob/main/heat-loss/calculate_heat_loss.yaml
   homeassistant:
-    min_version: "2024.10.0"
+    min_version: "2026.12.0"
 
   input:
     # =========================================================================
@@ -87,16 +90,21 @@ blueprint:
               unit_of_measurement: h
               mode: slider
 
-        boiler_duty_sensor:
-          name: Central heating active duty sensor (Optional)
+        heating_active_entity:
+          name: Central heating active entity (Optional)
           description: >
-            Numeric sensor (`0–100%`, `state_class: measurement`) indicating when space heating is active.
-            Used to exclude domestic hot water (DHW) energy increments when the heating circuit is idle.
+            Entity indicating when space heating is active—for example a native HVAC action sensor
+            (`heating`/`idle`), a boiler call-for-heat `binary_sensor` or `switch` (`on`/`off`),
+            or a numeric duty/power sensor (`> 0`). Queried via `recorder.get_history` to exclude
+            domestic hot water (DHW) energy increments when space heating is idle.
+            Note: `climate` entities only record their mode (`heat`/`off`) in state history, not `hvac_action`.
           default:
           selector:
             entity:
               filter:
-                domain: sensor
+                - domain: sensor
+                - domain: binary_sensor
+                - domain: switch
 
         thermal_mass_capacity_kwh_per_k:
           name: Building thermal mass capacity (Optional)
@@ -159,6 +167,7 @@ blueprint:
           name: Occupancy count entity (Optional)
           description: >
             Zone or numeric sensor whose state represents the number of people at home (e.g. `zone.home`).
+            Time-weighted over the full analysis window via `recorder.get_history`.
           default:
           selector:
             entity:
@@ -204,9 +213,9 @@ blueprint:
           name: External windows, doors & covers (Optional)
           description: >
             Select windows, patio doors, or covers that vent conditioned air to the outside
-            (avoid selecting brief-use entry doors if they are opened daily). If any selected entity
-            is open (`on` or `open`), or was opened during the analysis window, the Theoretical and
-            Design outputs will not be overwritten.
+            (avoid selecting brief-use entry doors if they are opened daily). Checked across the full
+            analysis window via `recorder.get_history`; if any selected entity was open (`on`, `open`,
+            or `opening`), the Theoretical and Design outputs will not be overwritten.
           default: []
           selector:
             entity:
@@ -326,7 +335,7 @@ variables:
   outdoor_sensor: !input outdoor_temp_sensor
   gas_entity: !input gas_use_entity
   eff: !input efficiency
-  boiler_duty_entity: !input boiler_duty_sensor
+  heating_entity: !input heating_active_entity
   openings_list: !input openings_entities
   elec_entity: !input electricity_use_entity
   elec_factor: !input electricity_heat_factor
@@ -342,39 +351,113 @@ variables:
   out_design_wk: !input output_design_heat_loss
   out_design_kw: !input output_design_power_kw
   elec_use: 0
+  state_history: {}
 
 actions:
+  - variables:
+      window_end_dt: "{{ now() }}"
+      window_start_dt: "{{ now() - timedelta(hours=tw) }}"
+      lookback_start_dt: "{{ now() - timedelta(hours=tw, minutes=40) }}"
+      window_start_ts: "{{ (now() - timedelta(hours=tw)).timestamp() }}"
+      window_end_ts: "{{ now().timestamp() }}"
+      history_entities: >-
+        {%- set ids = [] -%}
+        {%- if heating_entity is not none and heating_entity != '' -%}
+          {%- set ids = ids + [heating_entity] -%}
+        {%- endif -%}
+        {%- if occ_entity is not none and occ_entity != '' -%}
+          {%- set ids = ids + [occ_entity] -%}
+        {%- endif -%}
+        {%- if openings_list is iterable and openings_list is not string and (openings_list | length) > 0 -%}
+          {%- set ids = ids + (openings_list | list) -%}
+        {%- endif -%}
+        {{ ids | unique | list }}
+
   - alias: Get indoor and outdoor temperature statistics (5 min means)
     action: recorder.get_statistics
     data:
       period: 5minute
       types:
         - mean
-      start_time: "{{ now() - timedelta(hours=tw) }}"
-      end_time: "{{ now() }}"
+      start_time: "{{ window_start_dt }}"
+      end_time: "{{ window_end_dt }}"
       statistic_ids:
         - "{{ indoor_sensor }}"
         - "{{ outdoor_sensor }}"
     response_variable: io_list
 
+  - alias: Get heating fuel usage statistics (5 min changes)
+    action: recorder.get_statistics
+    data:
+      period: 5minute
+      types:
+        - change
+      start_time: "{{ window_start_dt }}"
+      end_time: "{{ window_end_dt }}"
+      statistic_ids:
+        - "{{ gas_entity }}"
+    response_variable: gas_stats
+
+  - alias: Optionally get electricity usage statistics (5 min changes)
+    if:
+      - condition: template
+        value_template: "{{ elec_entity is not none and elec_entity != '' }}"
+    then:
+      - action: recorder.get_statistics
+        data:
+          period: 5minute
+          types:
+            - change
+          start_time: "{{ window_start_dt }}"
+          end_time: "{{ window_end_dt }}"
+          statistic_ids:
+            - "{{ elec_entity }}"
+        response_variable: elec_stats
+      - variables:
+          elec_changes: "{{ elec_stats.statistics.get(elec_entity, []) | map(attribute='change') | select('number') | list }}"
+          elec_use: "{{ elec_changes | sum }}"
+
+  - alias: Optionally get recorder state history for heating status, openings, and occupancy
+    if:
+      - condition: template
+        value_template: "{{ (history_entities | length) > 0 }}"
+    then:
+      - action: recorder.get_history
+        data:
+          start_time: "{{ lookback_start_dt }}"
+          end_time: "{{ window_end_dt }}"
+          entity_id: "{{ history_entities }}"
+          allow_truncation: true
+        response_variable: hist_resp
+      - variables:
+          state_history: "{{ hist_resp.get('history', {}) }}"
+
   - variables:
       in_stats: "{{ io_list.statistics.get(indoor_sensor, []) }}"
       out_stats: "{{ io_list.statistics.get(outdoor_sensor, []) }}"
-      window_start_ts: "{{ (now() - timedelta(hours=tw)).timestamp() }}"
-      any_opening_active_in_window: >-
-        {%- set ns = namespace(opened=false) -%}
-        {%- if openings_list is iterable and (openings_list | length) > 0 -%}
+      gas_raw: "{{ gas_stats.statistics.get(gas_entity, []) }}"
+      heating_hist: "{{ state_history.get(heating_entity, []) if heating_entity else [] }}"
+      occ_hist: "{{ state_history.get(occ_entity, []) if occ_entity else [] }}"
+      openings_open_minutes: >-
+        {%- set ns = namespace(open_s=0.0) -%}
+        {%- set ws = window_start_ts | float(0) -%}
+        {%- set we = window_end_ts | float(0) -%}
+        {%- if openings_list is iterable and openings_list is not string and (openings_list | length) > 0 -%}
           {%- for ent in openings_list -%}
-            {%- set st = states(ent) -%}
-            {%- set lc = states[ent].last_changed if states[ent] is defined and states[ent] is not none else none -%}
-            {%- if st in ['on', 'open', 'opening'] -%}
-              {%- set ns.opened = true -%}
-            {%- elif lc is not none and as_timestamp(lc, 0) > (window_start_ts | float(0)) and st in ['off', 'closed'] -%}
-              {%- set ns.opened = true -%}
-            {%- endif -%}
+            {%- set segs = state_history.get(ent, []) -%}
+            {%- for seg in segs -%}
+              {%- if (seg.get('state', '') | string | lower) in ['on', 'open', 'opening'] -%}
+                {%- set s = [as_timestamp(seg.start, ws), ws] | max -%}
+                {%- set e = [as_timestamp(seg.end, we), we] | min -%}
+                {%- if e > s -%}
+                  {%- set ns.open_s = ns.open_s + (e - s) -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
           {%- endfor -%}
         {%- endif -%}
-        {{ ns.opened }}
+        {{ (ns.open_s / 60.0) | round(1) }}
+      any_opening_active_in_window: "{{ (openings_open_minutes | float(0)) > 0 }}"
       mean_delta_t: >-
         {%- set d = namespace(diffs=[]) -%}
         {%- for in_e in in_stats if in_e.get('mean') is not none -%}
@@ -393,94 +476,74 @@ actions:
         {%- else -%}
           0.0
         {%- endif -%}
-
-  - alias: Optionally get electricity usage
-    choose:
-      - conditions: "{{ elec_entity is not none and elec_entity != '' }}"
-        sequence:
-          - action: recorder.get_statistics
-            data:
-              period: 5minute
-              start_time: "{{ now() - timedelta(hours=tw) }}"
-              end_time: "{{ now() }}"
-              statistic_ids:
-                - "{{ elec_entity }}"
-              types:
-                - change
-            response_variable: elec_stats
-          - variables:
-              elec_changes: "{{ elec_stats.statistics.get(elec_entity, []) | map(attribute='change') | select('number') | list }}"
-              elec_use: "{{ elec_changes | sum }}"
-    default: []
-
-  - alias: Get gas usage and optional heating-demand filter statistics
-    action: recorder.get_statistics
-    data:
-      period: 5minute
-      start_time: "{{ now() - timedelta(hours=tw, minutes=40) }}"
-      end_time: "{{ now() }}"
-      statistic_ids: >-
-        {%- set ids = [gas_entity] -%}
-        {%- if boiler_duty_entity is not none and boiler_duty_entity != '' -%}
-          {%- set ids = ids + [boiler_duty_entity] -%}
-        {%- endif -%}
-        {{ ids }}
-      types:
-        - change
-        - mean
-    response_variable: gas_and_filter_stats
-
-  - variables:
-      gas_raw: "{{ gas_and_filter_stats.statistics.get(gas_entity, []) }}"
-      duty_raw: "{{ gas_and_filter_stats.statistics.get(boiler_duty_entity, []) if boiler_duty_entity else [] }}"
       total_gas_use: >-
         {%- set ns = namespace(total=0.0) -%}
         {%- for g in gas_raw -%}
-          {%- set g_ts = as_timestamp(g.start) -%}
           {%- set chg = g.get('change') | float(0) -%}
-          {%- if g_ts >= (window_start_ts | float(0)) and chg > 0 -%}
+          {%- if chg > 0 -%}
             {%- set ns.total = ns.total + chg -%}
           {%- endif -%}
         {%- endfor -%}
         {{ ns.total | round(3) }}
       heating_gas_use: >-
         {%- set ns = namespace(heating=0.0) -%}
+        {%- set has_heating_hist = (heating_hist | length) > 0 -%}
         {%- for g in gas_raw -%}
-          {%- set g_ts = as_timestamp(g.start) -%}
           {%- set chg = g.get('change') | float(0) -%}
-          {%- if g_ts >= (window_start_ts | float(0)) and chg > 0 -%}
-            {%- set lookback_start = g_ts - 2100 -%}
-            {%- set lookback_end = g_ts + 300 -%}
-            {%- set f = namespace(has_duty_data=false, duty_active=false) -%}
-            {%- for d in duty_raw -%}
-              {%- set d_ts = as_timestamp(d.start) -%}
-              {%- if d_ts >= lookback_start and d_ts <= lookback_end and d.get('mean') is not none -%}
-                {%- set f.has_duty_data = true -%}
-                {%- if (d.get('mean') | float(0)) > 0 -%}
-                  {%- set f.duty_active = true -%}
+          {%- if chg > 0 -%}
+            {%- if not has_heating_hist -%}
+              {%- set ns.heating = ns.heating + chg -%}
+            {%- else -%}
+              {%- set g_ts = as_timestamp(g.start) -%}
+              {%- set lookback_start = g_ts - 2100 -%}
+              {%- set lookback_end = g_ts + 300 -%}
+              {%- set f = namespace(active=false) -%}
+              {%- for seg in heating_hist -%}
+                {%- set s = as_timestamp(seg.start, 0) -%}
+                {%- set e = as_timestamp(seg.end, 0) -%}
+                {%- if s <= lookback_end and e >= lookback_start -%}
+                  {%- set st = (seg.get('state', '') | string | lower) -%}
+                  {%- if st in ['heating', 'on', 'true', 'active', 'running'] or (st | float(0)) > 0 -%}
+                    {%- set f.active = true -%}
+                  {%- endif -%}
                 {%- endif -%}
-              {%- endif -%}
-            {%- endfor -%}
-            {%- if f.has_duty_data -%}
-              {%- if f.duty_active -%}
+              {%- endfor -%}
+              {%- if f.active -%}
                 {%- set ns.heating = ns.heating + chg -%}
               {%- endif -%}
-            {%- else -%}
-              {%- set ns.heating = ns.heating + chg -%}
             {%- endif -%}
           {%- endif -%}
         {%- endfor -%}
         {{ ns.heating | round(3) }}
       excluded_dhw_gas_use: "{{ (total_gas_use - heating_gas_use) | round(3) }}"
-
-  - variables:
-      window_hours: "{{ [tw | float(24), 1.0] | max }}"
       occupants_count: >-
         {%- if occ_entity is not none and occ_entity != '' -%}
-          {{ states(occ_entity) | float(0) }}
+          {%- set ws = window_start_ts | float(0) -%}
+          {%- set we = window_end_ts | float(0) -%}
+          {%- set ns = namespace(weighted=0.0, total_s=0.0) -%}
+          {%- for seg in occ_hist -%}
+            {%- set val = seg.get('state') | float(-1) -%}
+            {%- if val >= 0 -%}
+              {%- set s = [as_timestamp(seg.start, ws), ws] | max -%}
+              {%- set e = [as_timestamp(seg.end, we), we] | min -%}
+              {%- if e > s -%}
+                {%- set dur = e - s -%}
+                {%- set ns.weighted = ns.weighted + (val * dur) -%}
+                {%- set ns.total_s = ns.total_s + dur -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if ns.total_s > 0 -%}
+            {{ (ns.weighted / ns.total_s) | round(2) }}
+          {%- else -%}
+            {{ states(occ_entity) | float(0) }}
+          {%- endif -%}
         {%- else -%}
           0.0
         {%- endif -%}
+
+  - variables:
+      window_hours: "{{ [tw | float(24), 1.0] | max }}"
       heating_power_w: "{{ ((heating_gas_use * (eff | float(0.85)) * 1000.0) / window_hours) | round(1) }}"
       elec_power_w: "{{ (((elec_use | float(0)) * (elec_factor | float(0.9)) * 1000.0) / window_hours) | round(1) }}"
       occupant_power_w: "{{ (occupants_count * (occ_watts | float(80))) | round(1) }}"
@@ -572,6 +635,8 @@ actions:
       total_gas_kwh: "{{ total_gas_use }}"
       heating_gas_kwh: "{{ heating_gas_use }}"
       excluded_dhw_gas_kwh: "{{ excluded_dhw_gas_use }}"
+      avg_occupants: "{{ occupants_count }}"
+      openings_open_minutes: "{{ openings_open_minutes }}"
       any_opening_active_in_window: "{{ any_opening_active_in_window }}"
       indoor_temp_change_k: "{{ indoor_temp_change }}"
       is_clean_steady_window: "{{ is_clean_steady_window }}"
