@@ -25,10 +25,12 @@ blueprint:
           model: 'TRADFRI on/off switch'
     lights:
       name: Lights
-      description: The lights to be controlled
+      description: The lights or switches to be controlled
       selector:
         entity:
-          domain: light
+          domain:
+            - light
+            - switch
           multiple: true
     post_action:
       name: Post-action
@@ -66,7 +68,7 @@ action:
           unbound_lights: "{{ lights | select('is_state', 'off') | list }}"
       - condition: template
         value_template: "{{ unbound_lights != [] }}"
-      - service: light.turn_on
+      - service: homeassistant.turn_on
         target:
           entity_id: "{{ unbound_lights }}"
   - conditions:
@@ -78,7 +80,7 @@ action:
           unbound_lights: "{{ lights | select('is_state', 'on') | list }}"
       - condition: template
         value_template: "{{ unbound_lights != [] }}"
-      - service: light.turn_off
+      - service: homeassistant.turn_off
         target:
           entity_id: "{{ unbound_lights }}"
 - condition: template
