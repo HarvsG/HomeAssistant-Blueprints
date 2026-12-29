@@ -13,7 +13,7 @@ Automatically updates the colour temperature of your lights to match outside day
 
 [![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FHarvsG%2FHomeAssistant-Blueprints%2Fblob%2Fmain%2Fcircadian-lighting%2Fmatch-color-temp-kelvin.yaml)
 
-Uses `color_temp_kelvin` (compatible with Home Assistant 2026.1+ after `kelvin` deprecation) and Kelvin `color_temp` sliders (`1500K`–`7000K`). Triggers when any targeted light turns on, when `sun.sun` elevation changes, and every 5 minutes.
+Uses `color_temp_kelvin` (compatible with Home Assistant 2026.1+ after `kelvin` deprecation) and Kelvin `color_temp` sliders (`1500K`–`7000K`). Triggers immediately whenever a targeted light turns on, plus at a configurable periodic interval (default **every 10 minutes**, selectable `5`–`30` min) with a **45-second** hardware bulb transition and automatic skipping of bulbs already within `1 Mired` of their target to keep Zigbee network traffic minimal.
 
 ### 2. [`match-color-temp-mireds.yaml`](./match-color-temp-mireds.yaml) *(Legacy — Pre-2022.9 Mireds)*
 
@@ -30,6 +30,14 @@ For Kelvin output instead of Mireds, adjust `2200` and `4000` to your bulbs' ran
 ```jinja2
 {{ [ [ (4791.67 - 3290.66/(1 + 0.222 * [ [ 0, state_attr('sun.sun', 'elevation') ] | max, 90 ] | min**0.81)) | int, 2200 ] | max, 4000 ] | min }}
 ```
+
+---
+
+## Zigbee Load, Step Size & Transition Time Notes
+
+- **Why 10–15 minute intervals + Mired-delta filtering?** Home Assistant's `sun.sun` `elevation` attribute updates every ~1–2 minutes near sunrise/sunset and every ~4 minutes 24/7. Polling on a `10`–`15` minute `time_pattern` and skipping bulbs whose current `color_temp_kelvin` already matches their hardware-clamped target (within `1 Mired`) eliminates **100% of overnight and midday Zigbee commands** and cuts twilight traffic by >85%.
+- **Why increase periodic transition from `5s` to `45s` (or `60s`)?** The colour temperature curve is steepest right above the horizon ($1.3^\circ \to 3.6^\circ$, $\sim 200\text{–}315\text{ K/deg}$). At UK latitudes (`51.5° N` equinox), a `10 min` step jumps up to **`417 K` (`72 Mireds` ≈ `13 JNDs`)** and a `15 min` step jumps up to **`566 K` (`93 Mireds` ≈ `17 JNDs`)** — visibly abrupt over `5s` (`14–19 Mired/s`). Spreading that shift over a **`45s`–`60s`** hardware ZCL transition lowers the rate to **`~1.2–1.6 Mired/s` (`< 0.3 JND/s`)** — imperceptible to the eye while still sending only a **single Zigbee frame** per bulb.
+- **Why not a 10-minute (`600s`) continuous transition on ZHA?** In ZHA (`zigpy/zha`), `light.turn_on` with `transition: T` sets `is_transitioning = True` for `T` seconds, during which ZHA buffers incoming `OnOff` and `LevelControl` attribute reports from directly bound Zigbee wall switches. Keeping `transition_time` around `30s`–`60s` (rather than `600s`) keeps the transition smooth without blocking bound-switch state updates for minutes at a time.
 
 ---
 

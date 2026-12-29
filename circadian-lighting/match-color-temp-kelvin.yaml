@@ -1,8 +1,11 @@
 blueprint:
   name: Match Outside Colour Temperature Kelvin
-  description: When a light turns on or the sun elevation changes, match the outside
-    colour temperature. It will apply to any bulb that supports color temperature.
-    It triggers; whenever a bulb turns on, on sun elevation changes and every 5 minutes.
+  description: >-
+    When a light turns on or at a regular interval (default every 10 minutes),
+    match the outside colour temperature derived from the sun's elevation.
+    Applies to any targeted bulb that supports colour temperature, skipping
+    bulbs whose colour temperature already matches the target to minimise
+    Zigbee network traffic.
   domain: automation
   input:
     target_lights:
@@ -30,6 +33,44 @@ blueprint:
           min: 1500
           max: 7000
           unit: kelvin
+    update_interval:
+      name: Periodic Update Interval
+      description: >-
+        How often turned-on lights are updated to track the sun's elevation.
+        Intervals of 10–15 minutes significantly reduce Zigbee mesh load
+        compared to triggering on every sun.sun elevation update (~2 min).
+      default: "/10"
+      selector:
+        select:
+          options:
+            - label: Every 5 minutes
+              value: "/5"
+            - label: Every 10 minutes (Default)
+              value: "/10"
+            - label: Every 12 minutes
+              value: "/12"
+            - label: Every 15 minutes
+              value: "/15"
+            - label: Every 20 minutes
+              value: "/20"
+            - label: Every 30 minutes
+              value: "/30"
+    transition_time:
+      name: Periodic Transition Time
+      description: >-
+        Duration (in seconds) over which already-on bulbs fade to the new
+        colour temperature during periodic updates. A 45–60s hardware ZCL
+        transition keeps 10–15 minute twilight jumps (~400–570 K) visually
+        imperceptible with zero extra Zigbee packets, while avoiding
+        multi-minute ZHA transition timers that buffer bound switch reports.
+      default: 45
+      selector:
+        number:
+          min: 0
+          max: 300
+          step: 5
+          unit_of_measurement: s
+          mode: slider
     brightness_action:
       name: Brightness
       description: When a device turns on its color temperature will be set, this
@@ -49,29 +90,41 @@ blueprint:
   source_url: https://github.com/HarvsG/HomeAssistant-Blueprints/blob/main/circadian-lighting/match-color-temp-kelvin.yaml
 variables:
   target_lights: !input target_lights
-  target_on_lights: '{{states.light | selectattr(''state'',''eq'',''on'') | selectattr(''attributes.supported_color_modes'',''match'',".*color_temp.*")
-    | map(attribute=''entity_id'') | select("in",target_lights) | list }}'
   min_color_temp: !input min_color_temp
   max_color_temp: !input max_color_temp
+  transition_time: !input transition_time
   color_temp: '{{ [([(((4791.67 - 3290.66/(1 + 0.222 * ([([0,state_attr(''sun.sun'',
     ''elevation'')]|max),90]|min**0.81))))|int),max_color_temp]|max),min_color_temp]|min}}'
+  lights_to_update: >-
+    {%- set ns = namespace(entities=[]) -%}
+    {%- for light in states.light
+       | selectattr('entity_id', 'in', target_lights)
+       | selectattr('state', 'eq', 'on')
+       | selectattr('attributes.supported_color_modes', 'defined') -%}
+      {%- if 'color_temp' in light.attributes.supported_color_modes -%}
+        {%- set bulb_min_k = light.attributes.min_color_temp_kelvin | default(1500, true) | int -%}
+        {%- set bulb_max_k = light.attributes.max_color_temp_kelvin | default(7000, true) | int -%}
+        {%- set clamped_target_k = [[color_temp | int, bulb_min_k] | max, bulb_max_k] | min -%}
+        {%- set current_k = light.attributes.color_temp_kelvin -%}
+        {%- if current_k is none or (current_k | int(0)) <= 0 or ((1000000 // (current_k | int)) - (1000000 // clamped_target_k)) | abs > 1 -%}
+          {%- set ns.entities = ns.entities + [light.entity_id] -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{ ns.entities }}
 trigger:
 - platform: state
   entity_id: !input target_lights
   to: 'on'
   id: single_light_on
-- platform: state
-  entity_id:
-  - sun.sun
-  attribute: elevation
-  id: elevation_change
 - platform: time_pattern
-  minutes: '5'
-  id: every_5_min
+  minutes: !input update_interval
+  id: periodic_update
 condition:
 - condition: template
-  value_template: '{{ (states.light | selectattr(''state'',''eq'',''on'') | map(attribute=''entity_id'')
-    | list)!= [] }}'
+  value_template: >-
+    {{ (trigger.id == 'single_light_on' and 'color_temp' in (state_attr(trigger.entity_id, 'supported_color_modes') or []))
+       or (trigger.id == 'periodic_update' and lights_to_update != []) }}
 action:
 - choose:
   - conditions:
@@ -88,17 +141,13 @@ action:
     - choose:
       default: !input brightness_action
   - conditions:
-    - condition: or
-      conditions:
-      - condition: trigger
-        id: every_5_min
-      - condition: trigger
-        id: elevation_change
+    - condition: trigger
+      id: periodic_update
     sequence:
     - service: light.turn_on
       data:
         color_temp_kelvin: '{{color_temp}}'
-        transition: 5
+        transition: '{{transition_time}}'
       target:
-        entity_id: '{{target_on_lights}}'
+        entity_id: '{{lights_to_update}}'
 mode: parallel
