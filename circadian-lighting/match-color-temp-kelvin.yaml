@@ -1,11 +1,12 @@
 blueprint:
   name: Match Outside Colour Temperature Kelvin
   description: >-
-    When a light turns on or at a regular interval (default every 10 minutes),
-    match the outside colour temperature derived from the sun's elevation.
-    Applies to any targeted bulb that supports colour temperature, skipping
-    bulbs whose colour temperature already matches the target to minimise
-    Zigbee network traffic.
+    When a light turns on or the sun's elevation changes (rate-limited to at
+    most once every 10 minutes), match the outside colour temperature. Applies
+    to any targeted bulb that supports colour temperature, using transition 0 on
+    turn-on, scaling periodic transition time dynamically with the size of the
+    colour temperature change, and skipping bulbs already at the target colour
+    temperature to minimise Zigbee traffic.
   domain: automation
   input:
     target_lights:
@@ -33,44 +34,6 @@ blueprint:
           min: 1500
           max: 7000
           unit: kelvin
-    update_interval:
-      name: Periodic Update Interval
-      description: >-
-        How often turned-on lights are updated to track the sun's elevation.
-        Intervals of 10–15 minutes significantly reduce Zigbee mesh load
-        compared to triggering on every sun.sun elevation update (~2 min).
-      default: "/10"
-      selector:
-        select:
-          options:
-            - label: Every 5 minutes
-              value: "/5"
-            - label: Every 10 minutes (Default)
-              value: "/10"
-            - label: Every 12 minutes
-              value: "/12"
-            - label: Every 15 minutes
-              value: "/15"
-            - label: Every 20 minutes
-              value: "/20"
-            - label: Every 30 minutes
-              value: "/30"
-    transition_time:
-      name: Periodic Transition Time
-      description: >-
-        Duration (in seconds) over which already-on bulbs fade to the new
-        colour temperature during periodic updates. A 45–60s hardware ZCL
-        transition keeps 10–15 minute twilight jumps (~400–570 K) visually
-        imperceptible with zero extra Zigbee packets, while avoiding
-        multi-minute ZHA transition timers that buffer bound switch reports.
-      default: 45
-      selector:
-        number:
-          min: 0
-          max: 300
-          step: 5
-          unit_of_measurement: s
-          mode: slider
     brightness_action:
       name: Brightness
       description: When a device turns on its color temperature will be set, this
@@ -92,39 +55,76 @@ variables:
   target_lights: !input target_lights
   min_color_temp: !input min_color_temp
   max_color_temp: !input max_color_temp
-  transition_time: !input transition_time
   color_temp: '{{ [([(((4791.67 - 3290.66/(1 + 0.222 * ([([0,state_attr(''sun.sun'',
     ''elevation'')]|max),90]|min**0.81))))|int),max_color_temp]|max),min_color_temp]|min}}'
-  lights_to_update: >-
-    {%- set ns = namespace(entities=[]) -%}
+  single_light_needs_update: >-
+    {%- if trigger.id != 'single_light_on' or trigger.to_state is none -%}
+      {{ false }}
+    {%- else -%}
+      {%- set attrs = trigger.to_state.attributes -%}
+      {%- if 'color_temp' not in (attrs.supported_color_modes | default([], true)) -%}
+        {{ false }}
+      {%- else -%}
+        {%- set bulb_min_k = attrs.min_color_temp_kelvin | default(1500, true) | int -%}
+        {%- set bulb_max_k = attrs.max_color_temp_kelvin | default(7000, true) | int -%}
+        {%- set clamped_target_k = [[color_temp | int, bulb_min_k] | max, bulb_max_k] | min -%}
+        {%- set current_k = attrs.color_temp_kelvin | default(none) -%}
+        {{ attrs.color_mode | default(none) != 'color_temp'
+           or current_k is none
+           or (current_k | int(0)) <= 0
+           or ((1000000 // (current_k | int)) - (1000000 // clamped_target_k)) | abs > 1 }}
+      {%- endif -%}
+    {%- endif -%}
+  transition_batches: >-
+    {%- set updates = namespace(items=[]) -%}
     {%- for light in states.light
        | selectattr('entity_id', 'in', target_lights)
        | selectattr('state', 'eq', 'on')
        | selectattr('attributes.supported_color_modes', 'defined') -%}
-      {%- if 'color_temp' in light.attributes.supported_color_modes -%}
-        {%- set bulb_min_k = light.attributes.min_color_temp_kelvin | default(1500, true) | int -%}
-        {%- set bulb_max_k = light.attributes.max_color_temp_kelvin | default(7000, true) | int -%}
+      {%- set attrs = light.attributes -%}
+      {%- if 'color_temp' in attrs.supported_color_modes -%}
+        {%- set bulb_min_k = attrs.min_color_temp_kelvin | default(1500, true) | int -%}
+        {%- set bulb_max_k = attrs.max_color_temp_kelvin | default(7000, true) | int -%}
         {%- set clamped_target_k = [[color_temp | int, bulb_min_k] | max, bulb_max_k] | min -%}
-        {%- set current_k = light.attributes.color_temp_kelvin -%}
-        {%- if current_k is none or (current_k | int(0)) <= 0 or ((1000000 // (current_k | int)) - (1000000 // clamped_target_k)) | abs > 1 -%}
-          {%- set ns.entities = ns.entities + [light.entity_id] -%}
+        {%- set target_mired = 1000000 // clamped_target_k -%}
+        {%- set current_k = attrs.color_temp_kelvin | default(none) -%}
+        {%- if attrs.color_mode | default(none) != 'color_temp' or current_k is none or (current_k | int(0)) <= 0 -%}
+          {%- set updates.items = updates.items + [{'entity_id': light.entity_id, 'transition': 60}] -%}
+        {%- else -%}
+          {%- set mired_diff = ((1000000 // (current_k | int)) - target_mired) | abs -%}
+          {%- if mired_diff > 1 -%}
+            {%- set dyn_transition = [[((mired_diff / 1.5) | round(0) | int), 2] | max, 60] | min -%}
+            {%- set updates.items = updates.items + [{'entity_id': light.entity_id, 'transition': dyn_transition}] -%}
+          {%- endif -%}
         {%- endif -%}
       {%- endif -%}
     {%- endfor -%}
-    {{ ns.entities }}
+    {%- set batches = namespace(items=[]) -%}
+    {%- for group in updates.items | groupby('transition') -%}
+      {%- set batches.items = batches.items + [{
+        'transition': group.grouper,
+        'entity_ids': group.list | map(attribute='entity_id') | list
+      }] -%}
+    {%- endfor -%}
+    {{ batches.items }}
 trigger:
 - platform: state
   entity_id: !input target_lights
   to: 'on'
   id: single_light_on
-- platform: time_pattern
-  minutes: !input update_interval
-  id: periodic_update
+- platform: state
+  entity_id:
+  - sun.sun
+  attribute: elevation
+  id: elevation_change
 condition:
 - condition: template
   value_template: >-
-    {{ (trigger.id == 'single_light_on' and 'color_temp' in (state_attr(trigger.entity_id, 'supported_color_modes') or []))
-       or (trigger.id == 'periodic_update' and lights_to_update != []) }}
+    {{ (trigger.id == 'single_light_on' and single_light_needs_update)
+       or (trigger.id == 'elevation_change'
+           and transition_batches | length > 0
+           and ((state_attr(this.entity_id, 'current') | int(0) == 0)
+                if (this is defined and this.entity_id is defined) else true)) }}
 action:
 - choose:
   - conditions:
@@ -134,6 +134,7 @@ action:
     - service: light.turn_on
       data:
         color_temp_kelvin: '{{color_temp}}'
+        transition: 0
       target:
         entity_id: '{{trigger.entity_id}}'
     - delay:
@@ -142,12 +143,19 @@ action:
       default: !input brightness_action
   - conditions:
     - condition: trigger
-      id: periodic_update
+      id: elevation_change
     sequence:
-    - service: light.turn_on
-      data:
-        color_temp_kelvin: '{{color_temp}}'
-        transition: '{{transition_time}}'
-      target:
-        entity_id: '{{lights_to_update}}'
+    - repeat:
+        for_each: '{{transition_batches}}'
+        sequence:
+        - service: light.turn_on
+          data:
+            color_temp_kelvin: '{{color_temp}}'
+            transition: '{{repeat.item.transition}}'
+          target:
+            entity_id: '{{repeat.item.entity_ids}}'
+    - delay:
+        minutes: 10
 mode: parallel
+max: 25
+max_exceeded: silent
