@@ -58,24 +58,6 @@ variables:
   max_color_temp: !input max_color_temp
   color_temp: '{{ [([(((4791.67 - 3290.66/(1 + 0.222 * ([([0,state_attr(''sun.sun'',
     ''elevation'')]|max),90]|min**0.81))))|int),max_color_temp]|max),min_color_temp]|min}}'
-  single_light_needs_update: >-
-    {%- if trigger.id != 'single_light_on' or trigger.to_state is none -%}
-      {{ false }}
-    {%- else -%}
-      {%- set attrs = trigger.to_state.attributes -%}
-      {%- if 'color_temp' not in (attrs.supported_color_modes | default([], true)) -%}
-        {{ false }}
-      {%- else -%}
-        {%- set bulb_min_k = attrs.min_color_temp_kelvin | default(1500, true) | int -%}
-        {%- set bulb_max_k = attrs.max_color_temp_kelvin | default(7000, true) | int -%}
-        {%- set clamped_target_k = [[color_temp | int, bulb_min_k] | max, bulb_max_k] | min -%}
-        {%- set current_k = attrs.color_temp_kelvin | default(none) -%}
-        {{ attrs.color_mode | default(none) != 'color_temp'
-           or current_k is none
-           or (current_k | int(0)) <= 0
-           or ((1000000 // (current_k | int)) - (1000000 // clamped_target_k)) | abs > 1 }}
-      {%- endif -%}
-    {%- endif -%}
   update_plan: >-
     {%- set ns = namespace(entities=[], max_mired_diff=0) -%}
     {%- for light in states.light
@@ -123,7 +105,7 @@ trigger:
 condition:
 - condition: template
   value_template: >-
-    {{ (trigger.id == 'single_light_on' and single_light_needs_update)
+    {{ (trigger.id == 'single_light_on' and trigger.entity_id in lights_to_update)
        or (trigger.id in ['elevation_change', 'fallback_timer']
            and lights_to_update | length > 0
            and ((state_attr(this.entity_id, 'current') | int(0) == 0)
