@@ -1,11 +1,12 @@
 blueprint:
   name: Match Outside Colour Temperature Kelvin
   description: >-
-    When a light turns on or the sun's elevation changes (rate-limited to at
-    most once every 10 minutes), match the outside colour temperature. Applies
-    to any targeted bulb that supports colour temperature, using transition 0 on
-    turn-on, scaling periodic transition time dynamically with the size of the
-    colour temperature change, and skipping bulbs already at the target colour
+    When a light turns on, when the sun's elevation changes, or on a regular
+    fallback timer (debounced to at most once every 10 minutes), match the
+    outside colour temperature. Applies to any targeted bulb that supports
+    colour temperature, using transition 0 on turn-on, scaling periodic
+    transition time dynamically from the bulb with the largest colour
+    temperature change, and skipping bulbs already at the target colour
     temperature to minimise Zigbee traffic.
   domain: automation
   input:
@@ -75,8 +76,8 @@ variables:
            or ((1000000 // (current_k | int)) - (1000000 // clamped_target_k)) | abs > 1 }}
       {%- endif -%}
     {%- endif -%}
-  transition_batches: >-
-    {%- set updates = namespace(items=[]) -%}
+  update_plan: >-
+    {%- set ns = namespace(entities=[], max_mired_diff=0) -%}
     {%- for light in states.light
        | selectattr('entity_id', 'in', target_lights)
        | selectattr('state', 'eq', 'on')
@@ -89,24 +90,23 @@ variables:
         {%- set target_mired = 1000000 // clamped_target_k -%}
         {%- set current_k = attrs.color_temp_kelvin | default(none) -%}
         {%- if attrs.color_mode | default(none) != 'color_temp' or current_k is none or (current_k | int(0)) <= 0 -%}
-          {%- set updates.items = updates.items + [{'entity_id': light.entity_id, 'transition': 60}] -%}
+          {%- set ns.entities = ns.entities + [light.entity_id] -%}
+          {%- set ns.max_mired_diff = [ns.max_mired_diff, 90] | max -%}
         {%- else -%}
           {%- set mired_diff = ((1000000 // (current_k | int)) - target_mired) | abs -%}
           {%- if mired_diff > 1 -%}
-            {%- set dyn_transition = [[((mired_diff / 1.5) | round(0) | int), 2] | max, 60] | min -%}
-            {%- set updates.items = updates.items + [{'entity_id': light.entity_id, 'transition': dyn_transition}] -%}
+            {%- set ns.entities = ns.entities + [light.entity_id] -%}
+            {%- set ns.max_mired_diff = [ns.max_mired_diff, mired_diff] | max -%}
           {%- endif -%}
         {%- endif -%}
       {%- endif -%}
     {%- endfor -%}
-    {%- set batches = namespace(items=[]) -%}
-    {%- for group in updates.items | groupby('transition') -%}
-      {%- set batches.items = batches.items + [{
-        'transition': group.grouper,
-        'entity_ids': group.list | map(attribute='entity_id') | list
-      }] -%}
-    {%- endfor -%}
-    {{ batches.items }}
+    {{ {
+      'entities': ns.entities,
+      'transition': [[((ns.max_mired_diff / 1.5) | round(0) | int), 2] | max, 60] | min
+    } }}
+  lights_to_update: '{{ update_plan.entities }}'
+  periodic_transition: '{{ update_plan.transition }}'
 trigger:
 - platform: state
   entity_id: !input target_lights
@@ -117,12 +117,15 @@ trigger:
   - sun.sun
   attribute: elevation
   id: elevation_change
+- platform: time_pattern
+  minutes: '/15'
+  id: fallback_timer
 condition:
 - condition: template
   value_template: >-
     {{ (trigger.id == 'single_light_on' and single_light_needs_update)
-       or (trigger.id == 'elevation_change'
-           and transition_batches | length > 0
+       or (trigger.id in ['elevation_change', 'fallback_timer']
+           and lights_to_update | length > 0
            and ((state_attr(this.entity_id, 'current') | int(0) == 0)
                 if (this is defined and this.entity_id is defined) else true)) }}
 action:
@@ -143,17 +146,16 @@ action:
       default: !input brightness_action
   - conditions:
     - condition: trigger
-      id: elevation_change
+      id:
+      - elevation_change
+      - fallback_timer
     sequence:
-    - repeat:
-        for_each: '{{transition_batches}}'
-        sequence:
-        - service: light.turn_on
-          data:
-            color_temp_kelvin: '{{color_temp}}'
-            transition: '{{repeat.item.transition}}'
-          target:
-            entity_id: '{{repeat.item.entity_ids}}'
+    - service: light.turn_on
+      data:
+        color_temp_kelvin: '{{color_temp}}'
+        transition: '{{periodic_transition}}'
+      target:
+        entity_id: '{{lights_to_update}}'
     - delay:
         minutes: 10
 mode: parallel
